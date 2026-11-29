@@ -7,7 +7,9 @@ set -euo pipefail
 #   - Phase 2 (post-reboot): installs NullMoth v3.1 NVIDIA driver offline using ~/Downloads files.
 #   - --upgrade-wex: updates WhateverXe.kext (0.8.6 patched) + WhateverXe-Graphics (0.4.5) + safe pmset.
 #   - --install-audio: syncs SimpleHDA.kext + nmxaudio=2 configs to OPENCORE and installs SimpleHDA-HAL.
-#   - --check: prints live verification for AirDrop, 144Hz display, Audio/Mic, and Dual GPU.
+#   - --install-cpu: installs CPUFriend 1.3.0 + CPUFriendDataProvider (LFM 800 MHz, EPP 0x40, perf-bias 1) to OPENCORE.
+#   - --igpu / --dual-gpu / --gpu-status: switches OPENCORE EFI between iGPU Only (RTX 3050 off) and Dual GPU.
+#   - --check: prints live verification for AirDrop, 144Hz display, Audio/Mic, CPU PM, and GPUs.
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 DL_DIR="${HOME}/Downloads"
@@ -28,16 +30,24 @@ while [ $# -gt 0 ]; do
         --phase2) MODE="phase2" ;;
         --upgrade-wex) MODE="upgrade-wex" ;;
         --install-audio) MODE="install-audio" ;;
+        --install-cpu) MODE="install-cpu" ;;
+        --igpu) MODE="igpu" ;;
+        --dual-gpu) MODE="dual-gpu" ;;
+        --gpu-status) MODE="gpu-status" ;;
         --check)  MODE="check" ;;
         -h|--help)
             cat <<'EOF'
-Usage: ./setup-tahoe.sh [--phase1 | --phase2 | --upgrade-wex | --install-audio | --check]
+Usage: ./setup-tahoe.sh [--phase1 | --phase2 | --upgrade-wex | --install-audio | --install-cpu | --igpu | --dual-gpu | --gpu-status | --check]
   (default)        Auto-detect Phase 1 (144Hz + EFI + pmset) or Phase 2 (NullMoth RTX 3050)
   --phase1         Force Phase 1 (Display 144Hz override + OPENCORE EFI sync + SimpleHDA HAL + pmset)
   --phase2         Force Phase 2 (Install NullMoth v3.1 RTX 3050 driver offline)
   --upgrade-wex    Sync patched WhateverXe 0.8.6 to OPENCORE, install WhateverXe-Graphics 0.4.5, apply safe pmset
   --install-audio  Sync SimpleHDA.kext + nmxaudio=2 configs to OPENCORE and install SimpleHDA-HAL 1.0.2
-  --check          Verify AirDrop, BOE 144Hz display, Audio/Mic, and Intel + NVIDIA GPUs
+  --install-cpu    Install CPUFriend 1.3.0 + CPUFriendDataProvider (800 MHz LFM, EPP 0x40, perf-bias 1) to OPENCORE
+  --igpu           Switch OPENCORE EFI to iGPU Only (disable RTX 3050 via SSDT-Disable_GPU_PEG1 + -nvoff)
+  --dual-gpu       Switch OPENCORE EFI back to Dual GPU (Intel UHD + RTX 3050 via SSDT-PEG1-KeepPower)
+  --gpu-status     Show live GPU mode, loaded drivers, CPU PM, and Metal device init latency (no sudo required)
+  --check          Verify AirDrop, BOE 144Hz display, Audio/Mic, CPU PM, and Intel + NVIDIA GPUs
 EOF
             exit 0
             ;;
@@ -101,6 +111,9 @@ sync_oc_configs_preserving_smbios() {
 
     cp -f "$REPO_DIR/EFI/OC/config-no-airdrop.plist" "$OC_DIR/config-no-airdrop.plist"
     cp -f "$REPO_DIR/EFI/OC/config-safe-7mb.plist" "$OC_DIR/config-safe-7mb.plist"
+    if [ -f "$REPO_DIR/EFI/OC/config-igpu.plist" ]; then
+        cp -f "$REPO_DIR/EFI/OC/config-igpu.plist" "$OC_DIR/config-igpu.plist"
+    fi
 
     echo "Writing updated config.plist while preserving live SMBIOS..."
     python3 - "$REPO_DIR/EFI/OC/config.plist" "$OC_DIR/config.plist" <<'PY'
@@ -120,6 +133,194 @@ with open(dst_path, "wb") as f:
     plistlib.dump(src, f, sort_keys=False)
 PY
     plutil -lint "$OC_DIR/config.plist"
+}
+
+transform_gpu_plist() {
+    local src_plist="$1" dst_plist="$2" target_mode="$3"
+    python3 - "$src_plist" "$dst_plist" "$target_mode" <<'PY'
+import plistlib, sys
+
+src_path, dst_path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+if mode not in ("igpu", "dual"):
+    raise ValueError(f"Unsupported GPU mode: {mode}")
+
+with open(src_path, "rb") as f:
+    cfg = plistlib.load(f)
+
+use_igpu = (mode == "igpu")
+found = set()
+for entry in cfg.get("ACPI", {}).get("Add", []):
+    path = entry.get("Path")
+    if path == "SSDT-Disable_GPU_PEG1.aml":
+        entry["Enabled"] = use_igpu
+        found.add(path)
+    elif path == "SSDT-PEG1-KeepPower.aml":
+        entry["Enabled"] = not use_igpu
+        found.add(path)
+    elif path == "SSDT-Enable_GPU_PEG1.aml":
+        entry["Enabled"] = False
+
+missing = {"SSDT-Disable_GPU_PEG1.aml", "SSDT-PEG1-KeepPower.aml"} - found
+if missing:
+    raise RuntimeError(f"Missing required ACPI entries in {src_path}: {sorted(missing)}")
+
+for patch in cfg.get("ACPI", {}).get("Patch", []):
+    if "SSDT-PEG1-KeepPower.aml" in patch.get("Comment", ""):
+        patch["Enabled"] = not use_igpu
+
+cfg.setdefault("Booter", {}).setdefault("Quirks", {})["ResizeAppleGpuBars"] = -1 if use_igpu else 0
+
+nvram_guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+nvram_add = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(nvram_guid, {})
+nv_tokens = {"nvfb=1", "nvaccel=1", "nvfbheads=4", "-nvkmsnosmooth", "-nvoff"}
+kept = [tok for tok in nvram_add.get("boot-args", "").split() if tok not in nv_tokens]
+if use_igpu:
+    kept.append("-nvoff")
+else:
+    kept.extend(["nvfb=1", "nvaccel=1", "nvfbheads=4", "-nvkmsnosmooth"])
+nvram_add["boot-args"] = " ".join(kept)
+
+with open(dst_path, "wb") as f:
+    plistlib.dump(cfg, f, sort_keys=False)
+PY
+}
+
+has_rtx3050_pci() {
+    ioreg -rl -c IOPCIDevice -d 1 2>/dev/null | grep -F '"vendor-id" = <de100000>' >/dev/null
+}
+
+show_cpu_pm() {
+    local loaded
+    loaded="$(kmutil showloaded --list-only 2>/dev/null | grep -iE "cpufriend|cputopologyrebuild|cputscsync" || true)"
+    [ -n "$loaded" ] && echo "$loaded"
+    python3 - <<'PY' || true
+import plistlib, subprocess
+raw = subprocess.check_output(["ioreg", "-lw0", "-r", "-c", "X86PlatformPlugin", "-a"])
+objs = plistlib.loads(raw)
+if objs:
+    pp = objs[0].get("IOPlatformPowerProfile", {})
+    fvs = pp.get("FrequencyVectors", [])
+    epp_m = b"epp" + b"\x00" * 17
+    pb_m = b"perf-bias" + b"\x00" * 11
+    parts = []
+    for i, v in enumerate(fvs):
+        lfm = v[4] * 100
+        ei, pi = v.find(epp_m), v.find(pb_m)
+        epp = f"0x{v[ei + 20]:02x}" if ei != -1 else "?"
+        pb = str(v[pi + 20]) if pi != -1 else "?"
+        parts.append(f"Vec{i}(LFM={lfm}MHz,EPP={epp},PB={pb})")
+    print(f"X86PM: CPUFloor={pp.get('CPUFloor')} MHz | " + " ".join(parts))
+PY
+}
+
+inject_cpufriend_in_plist() {
+    local repo_cfg="$1" live_cfg="$2"
+    python3 - "$repo_cfg" "$live_cfg" <<'PY'
+import copy, plistlib, sys
+
+repo_path, live_path = sys.argv[1], sys.argv[2]
+with open(repo_path, "rb") as f:
+    repo = plistlib.load(f)
+with open(live_path, "rb") as f:
+    live = plistlib.load(f)
+
+tpl = [
+    copy.deepcopy(x)
+    for x in repo.get("Kernel", {}).get("Add", [])
+    if x.get("BundlePath") in ("CPUFriend.kext", "CPUFriendDataProvider.kext")
+]
+if len(tpl) != 2:
+    raise RuntimeError(f"Expected CPUFriend + CPUFriendDataProvider in {repo_path}")
+
+kadd = [
+    x for x in live.get("Kernel", {}).get("Add", [])
+    if x.get("BundlePath") not in ("CPUFriend.kext", "CPUFriendDataProvider.kext")
+]
+idx = next((i + 1 for i, x in enumerate(kadd) if x.get("BundlePath") == "CpuTopologyRebuild.kext"), None)
+if idx is None:
+    idx = next((i + 1 for i, x in enumerate(kadd) if x.get("BundlePath") == "CpuTscSync.kext"), len(kadd))
+kadd[idx:idx] = tpl
+live["Kernel"]["Add"] = kadd
+
+with open(live_path, "wb") as f:
+    plistlib.dump(live, f, sort_keys=False)
+PY
+}
+
+show_gpu_status() {
+    echo "=== Live GPU Mode & Metal Latency ==="
+    if has_rtx3050_pci; then
+        echo "PCI RTX 3050 (10DE): Visible (Dual GPU / PEG1 powered ON)"
+    else
+        echo "PCI RTX 3050 (10DE): Hidden / Powered Off (iGPU Only)"
+    fi
+    echo "Loaded GPU kexts:"
+    kmutil showloaded --list-only 2>/dev/null | grep -iE "whateverxe|nvrm|nvaccel|nmxaudio|appleinteltgl|simplehda" || true
+    echo "CPU Power Management:"
+    show_cpu_pm
+    echo "Live boot-args: $(nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args 2>/dev/null | cut -f2-)"
+    python3 - <<'PY' || true
+import ctypes, time
+t0 = time.perf_counter()
+metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+metal.MTLCopyAllDevices.restype = ctypes.c_void_p
+metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+devs = metal.MTLCopyAllDevices()
+t1 = time.perf_counter()
+default_dev = metal.MTLCreateSystemDefaultDevice()
+t2 = time.perf_counter()
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+cf.CFArrayGetCount.restype = ctypes.c_long
+count = cf.CFArrayGetCount(devs) if devs else 0
+print(f"Metal init: MTLCopyAllDevices={((t1-t0)*1000):.1f} ms | MTLCreateDefault={((t2-t1)*1000):.1f} ms | Devices={count}")
+PY
+    if [ -x /Applications/1401.app/Contents/Resources/nullmoth-metal-devices ]; then
+        echo "Metal device names:"
+        /Applications/1401.app/Contents/Resources/nullmoth-metal-devices || true
+    fi
+}
+
+switch_live_gpu_mode() {
+    local target_mode="$1"
+    echo "============================================================"
+    if [ "$target_mode" = "igpu" ]; then
+        echo " Switching OPENCORE EFI -> iGPU Only (RTX 3050 disabled)"
+    else
+        echo " Switching OPENCORE EFI -> Dual GPU (Intel UHD + RTX 3050)"
+    fi
+    echo "============================================================"
+    echo
+
+    [ -f "$REPO_DIR/EFI/OC/ACPI/SSDT-Disable_GPU_PEG1.aml" ] || { echo "ERROR: Missing SSDT-Disable_GPU_PEG1.aml" >&2; exit 1; }
+    [ -f "$REPO_DIR/EFI/OC/ACPI/SSDT-PEG1-KeepPower.aml" ] || { echo "ERROR: Missing SSDT-PEG1-KeepPower.aml" >&2; exit 1; }
+
+    # shellcheck source=airdrop/efi_common.sh
+    source "$REPO_DIR/airdrop/efi_common.sh"
+    mount_opencore_efi
+
+    mkdir -p "$OC_DIR/ACPI"
+    cp -f "$REPO_DIR/EFI/OC/ACPI/SSDT-Disable_GPU_PEG1.aml" "$OC_DIR/ACPI/"
+    cp -f "$REPO_DIR/EFI/OC/ACPI/SSDT-PEG1-KeepPower.aml" "$OC_DIR/ACPI/"
+
+    SNAP="$OC_DIR/config-backup-$(date +%Y%m%d-%H%M%S).plist"
+    cp "$OC_DIR/config.plist" "$SNAP"
+    echo "Saved live EFI backup: $SNAP"
+
+    TMP_CFG="$(mktemp /tmp/oc-gpu-switch.XXXXXX.plist)"
+    transform_gpu_plist "$OC_DIR/config.plist" "$TMP_CFG" "$target_mode"
+    plutil -lint "$TMP_CFG"
+    cp -f "$TMP_CFG" "$OC_DIR/config.plist"
+    rm -f "$TMP_CFG"
+
+    if [ "$target_mode" = "igpu" ]; then
+        echo "Updated $OC_DIR/config.plist -> iGPU Only (preserved SMBIOS, WhateverXe, SimpleHDA, AirDrop)."
+        echo "Next: Restart macOS, then test app launch speed & verify with: ./setup-tahoe.sh --gpu-status"
+        echo "To restore RTX 3050 anytime: ./setup-tahoe.sh --dual-gpu && Restart"
+    else
+        echo "Updated $OC_DIR/config.plist -> Dual GPU (preserved SMBIOS, SimpleHDA, AirDrop)."
+        echo "Next: Restart macOS, then verify with: ./setup-tahoe.sh --gpu-status"
+    fi
 }
 
 run_checks() {
@@ -159,6 +360,9 @@ PY
     echo
     echo "=== 7. Audio Devices (Input / Output) ==="
     system_profiler SPAudioDataType || true
+    echo
+    echo "=== 8. CPU Power Management ==="
+    show_cpu_pm
 }
 
 if [ "$MODE" = "check" ]; then
@@ -166,9 +370,31 @@ if [ "$MODE" = "check" ]; then
     exit 0
 fi
 
+if [ "$MODE" = "gpu-status" ]; then
+    show_gpu_status
+    exit 0
+fi
+
+if [ "$MODE" = "igpu" ]; then
+    switch_live_gpu_mode "igpu"
+    exit 0
+fi
+
+if [ "$MODE" = "dual-gpu" ]; then
+    switch_live_gpu_mode "dual"
+    exit 0
+fi
+
 if [ "$MODE" = "auto" ]; then
-    if ioreg -r -c IOPCIDevice -d 1 | grep -q '"vendor-id" = <de100000>'; then
-        if kmutil showloaded --list-only 2>/dev/null | grep -q 'com\.nullmoth\.NVRM'; then
+    if nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args 2>/dev/null | grep -w -- '-nvoff' >/dev/null; then
+        echo "Detected: Currently booted in iGPU Only mode (-nvoff)."
+        show_gpu_status
+        echo
+        echo "Tip: Run './setup-tahoe.sh --dual-gpu' to switch back to Dual GPU, or '--phase1' to force full reinstall."
+        exit 0
+    fi
+    if has_rtx3050_pci; then
+        if kmutil showloaded --list-only 2>/dev/null | grep -E 'com\.nullmoth\.NVRM' >/dev/null; then
             echo "Detected: RTX 3050 is visible and NullMoth is already loaded."
             run_checks
             exit 0
@@ -211,6 +437,53 @@ Next steps:
   1. Restart macOS once so WhateverXe 0.8.6 + WhateverXe-Graphics 0.4.5 load cleanly.
   2. After rebooting, verify with:
        ./setup-tahoe.sh --check
+EOF
+    exit 0
+fi
+
+if [ "$MODE" = "install-cpu" ]; then
+    echo "============================================================"
+    echo " Installing CPUFriend 1.3.0 (LFM 800 MHz, EPP 0x40, PB 1)"
+    echo "============================================================"
+    echo
+    [ -d "$REPO_DIR/EFI/OC/Kexts/CPUFriend.kext" ] || { echo "ERROR: Missing EFI/OC/Kexts/CPUFriend.kext" >&2; exit 1; }
+    [ -d "$REPO_DIR/EFI/OC/Kexts/CPUFriendDataProvider.kext" ] || { echo "ERROR: Missing EFI/OC/Kexts/CPUFriendDataProvider.kext" >&2; exit 1; }
+
+    echo "[1/2] Mounting OPENCORE EFI partition and copying CPUFriend kexts..."
+    # shellcheck source=airdrop/efi_common.sh
+    source "$REPO_DIR/airdrop/efi_common.sh"
+    mount_opencore_efi
+    mkdir -p "$KEXT_DIR"
+    for kname in CPUFriend.kext CPUFriendDataProvider.kext; do
+        rm -rf "${KEXT_DIR:?}/$kname"
+        cp -RX "$REPO_DIR/EFI/OC/Kexts/$kname" "$KEXT_DIR/"
+    done
+
+    echo "[2/2] Registering CPUFriend in live config.plist (preserving SMBIOS & GPU/AirDrop mode)..."
+    SNAP="$OC_DIR/config-backup-$(date +%Y%m%d-%H%M%S).plist"
+    cp "$OC_DIR/config.plist" "$SNAP"
+    echo "Saved live EFI backup: $SNAP"
+
+    TMP_CFG="$(mktemp /tmp/oc-cpu-install.XXXXXX.plist)"
+    cp -f "$OC_DIR/config.plist" "$TMP_CFG"
+    inject_cpufriend_in_plist "$REPO_DIR/EFI/OC/config.plist" "$TMP_CFG"
+    plutil -lint "$TMP_CFG"
+    cp -f "$TMP_CFG" "$OC_DIR/config.plist"
+    rm -f "$TMP_CFG"
+
+    cp -f "$REPO_DIR/EFI/OC/config-igpu.plist" "$OC_DIR/config-igpu.plist"
+    cp -f "$REPO_DIR/EFI/OC/config-no-airdrop.plist" "$OC_DIR/config-no-airdrop.plist"
+    cp -f "$REPO_DIR/EFI/OC/config-safe-7mb.plist" "$OC_DIR/config-safe-7mb.plist"
+
+    cat <<'EOF'
+
+============================================================
+ CPUFRIEND SETUP COMPLETE!
+============================================================
+Next steps:
+  1. Restart macOS once so CPUFriend 1.3.0 + CPUFriendDataProvider take effect.
+  2. After rebooting, verify LFM=800MHz & EPP=0x40 with:
+       ./setup-tahoe.sh --gpu-status
 EOF
     exit 0
 fi

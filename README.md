@@ -19,7 +19,7 @@ Cấu hình **OpenCore (`DBG-109-2026-10-23`)** cho **macOS Tahoe `26.7.3 (25G34
 | Thành phần | Phần cứng | Trạng thái | Ghi chú |
 | --- | --- | --- | --- |
 | **Máy** | Lenovo LOQ 15IAX9E (`83LK`) | Hoạt động | SMBIOS `MacBookPro16,1` (được macOS 26 Tahoe hỗ trợ gốc) |
-| **CPU** | Intel Core i5-12450HX (12th Gen) | Hoạt động | `CpuTopologyRebuild 2.0.2` + `CpuTscSync 1.1.2` |
+| **CPU** | Intel Core i5-12450HX (12th Gen) | Hoạt động | `CpuTopologyRebuild 2.0.2` + `CpuTscSync 1.1.2` + `CPUFriend 1.3.0` (`LFM 800 MHz`, `EPP 0x40`, `perf-bias 1`) |
 | **iGPU** | Intel UHD Graphics (`8086:468B`, rev `0x0C`) | Hoạt động | `WhateverXe 0.8.6` (patched) + `WhateverXe-Graphics 0.4.5`, Metal 2, 1536 MB, chỉnh sáng `AppleBacklightDisplay` |
 | **dGPU** | NVIDIA GeForce RTX 3050 6GB Laptop GPU (`10DE:25AC`, sub `17AA:3DA0`) | Hoạt động song song | `SSDT-PEG1-KeepPower.aml` + `AMFIPass 1.4.1` + `NullMoth v3.1` (`NVRM`/`NVAccel`/`NVRMFB`/`NVRMAGDC`), Metal 3, 6 GB VRAM, xuất HDMI |
 | **Màn hình** | Internal eDP `BOE NE156FHM-NX9` (`1920x1080`) + HDMI ngoài | Hoạt động | Màn trong `60 / 120 / 144 Hz` (qua [`display-144hz/`](display-144hz/)) trên Intel UHD; HDMI ngoài trên RTX 3050 |
@@ -44,6 +44,7 @@ Cấu hình **OpenCore (`DBG-109-2026-10-23`)** cho **macOS Tahoe `26.7.3 (25G34
 
 ### B. Nguồn gốc các Kext chính trên nhánh Tahoe
 - **Core & Đồ họa:** `Lilu 1.7.3`, `AMFIAnchor 0.1.2` + `AMFIAnchorInjector 1.0.0`, `AMFIPass 1.4.1`, `WhateverXe 0.8.6` (bản vá [WhateverXe-0.8.6-LOQ-ADL-HX.patch](patches/WhateverXe-0.8.6-LOQ-ADL-HX.patch)), `BrightnessKeys 1.0.4`.
+- **CPU & Quản lý xung:** `CpuTopologyRebuild 2.0.2`, `CpuTscSync 1.1.2`, `CPUFriend 1.3.0` ([acidanthera/CPUFriend](https://github.com/acidanthera/CPUFriend/releases)) + `CPUFriendDataProvider.kext` (`LFM 800 MHz`, `EPP 0x40`, `perf-bias 1`).
 - **Âm thanh & Mic (`Realtek ALC257`):** `SimpleHDA 1.0.2` ([laobamac/SimpleHDA](https://github.com/laobamac/SimpleHDA/releases)) + `AppleALC 1.9.9` (`layout-id = 18`).
 - **Wi-Fi, Bluetooth & AirDrop (Tahoe `25.x`):**
   - `ForbiddenItlwm 0.7.0-alpha.4 (Tahoe)` & `BTLEAdvFixup 0.9.8 (Tahoe)`: https://github.com/retropineaple/ForbiddenItlwm/releases
@@ -108,6 +109,11 @@ Script [`setup-tahoe.sh`](setup-tahoe.sh) tự nhận biết máy đang ở Giai
 - **Cài trắng macOS lần đầu:** Tạm copy `EFI/OC/config-safe-7mb.plist` → `EFI/OC/config.plist` để cài đặt ở chế độ VESA 7MB, sau đó cài `WhateverXe-Graphics-0.4.5.pkg`, đổi lại `config.plist` chính và Reset NVRAM 1 lần.
 - **Nâng cấp WhateverXe 0.8.6 (LOQ patch) + Graphics 0.4.5 + `pmset` chống sập DarkWake/Hibernate:** chạy `./setup-tahoe.sh --upgrade-wex` (tự cập nhật `WhateverXe.kext` lên phân vùng `OPENCORE`, cài `WhateverXe-Graphics-0.4.5.pkg` giữ nguyên NullMoth/AuxKC, và cấu hình `pmset` an toàn: Pin `5p/10p`, Sạc `20p/30p`) rồi Restart.
 - **Cài `SimpleHDA 1.0.2` khôi phục Mic & Loa chuẩn `ALC257`:** chạy `./setup-tahoe.sh --install-audio` (đồng bộ `SimpleHDA.kext` + `nmxaudio=2` vào `OPENCORE`, cài `SimpleHDA-HAL-1.0.2.pkg`) rồi Restart.
+- **Tối ưu xung CPU (`CPUFriend 1.3.0`, `LFM 800 MHz`, `EPP 0x40`, `perf-bias 1`):** chạy `./setup-tahoe.sh --install-cpu` (giữ nguyên chế độ `iGPU Only`/`Dual GPU` và SMBIOS hiện tại) rồi Restart.
+- **Chuyển nhanh `iGPU Only` (ngắt RTX 3050) ↔ `Dual GPU`:**
+  - Chuyển sang thuần Intel UHD (`SSDT-Disable_GPU_PEG1.aml` + `-nvoff`, giữ nguyên `WhateverXe`, `144 Hz`, AirDrop, Mic, và SMBIOS): `./setup-tahoe.sh --igpu` (hoặc dùng mẫu `EFI/OC/config-igpu.plist`) rồi **Restart**.
+  - Bật lại `RTX 3050` (`Dual GPU`): `./setup-tahoe.sh --dual-gpu` rồi **Restart**.
+  - Kiểm tra GPU đang chạy & độ trễ khởi tạo Metal (không cần `sudo`): `./setup-tahoe.sh --gpu-status`.
 - **Tắt AirDrop quay lại `AirportItlwm Tahoe`:** chạy `./airdrop/revert-airdrop.sh` (hoặc đổi sang `EFI/OC/config-no-airdrop.plist`) rồi Restart.
 - **Cứu hộ khi lỗi driver NVIDIA:** Tại menu OpenCore chọn **`1401: Start once without NVIDIA driver`** hoặc **`1401: Remove NVIDIA driver`** (`NullMothSafe.efi`).
 - **Sửa lỗi gõ Tiếng Việt (`OpenKey` + `ABC`):** Xem [`keyboard-vn/fix-keyboard-vn.sh`](keyboard-vn/fix-keyboard-vn.sh).
